@@ -18,6 +18,10 @@ jobs:
     defaults:
       run:
         working-directory: gitbook
+    env:
+      # `secrets` cannot be used in a step-level `if`, so expose the check here.
+      HAS_PAGES_DEPLOY_KEY: ${{ secrets.GH_PAGES_DEPLOY_KEY != '' }}
+      PAGES_REPOSITORY: ${{ vars.GH_PAGES_REPOSITORY || '9router/9router.github.io' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -37,14 +41,20 @@ jobs:
       - name: Add .nojekyll
         run: touch out/.nojekyll
 
-      - name: Deploy to 9router.github.io
+      - name: Deploy to Pages
+        if: env.HAS_PAGES_DEPLOY_KEY == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           deploy_key: ${{ secrets.GH_PAGES_DEPLOY_KEY }}
-          external_repository: 9router/9router.github.io
+          external_repository: ${{ env.PAGES_REPOSITORY }}
           publish_branch: main
           publish_dir: gitbook/out
           force_orphan: true
           user_name: github-actions[bot]
           user_email: github-actions[bot]@users.noreply.github.com
           commit_message: "deploy: ${{ github.sha }}"
+
+      - name: Skip deploy (no deploy key configured)
+        if: env.HAS_PAGES_DEPLOY_KEY != 'true'
+        run: |
+          echo "::notice::GH_PAGES_DEPLOY_KEY is not set in this repository — static export succeeded but deployment was skipped."

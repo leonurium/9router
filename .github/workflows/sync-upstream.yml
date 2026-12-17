@@ -1,0 +1,250 @@
+name: Sync Upstream and Build Docker Image
+
+# Upstream (decolua/9router) no longer publishes GitHub Releases — it only pushes
+# tags and version bumps to master. Gating on /releases/latest therefore froze the
+# sync at v0.5.35 forever. We now gate on real git divergence instead.
+#
+# Multi-arch images are built on native runners (amd64 + arm64) and merged into a
+# single manifest. Building arm64 through QEMU is not viable here: `npm install`
+# for this app did not finish within 2 hours under emulation.
+
+on:
+  schedule:
+    # Check upstream every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force sync + Docker build even when upstream has no new commits'
+        type: boolean
+        default: false
+
+# Needed to push the rebased branch back to this repo.
+permissions:
+  contents: write
+
+# Never let two syncs race each other on master.
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: decolua/9router
+  TARGET_BRANCH: master
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      version: ${{ steps.sync.outputs.version }}
+      sha: ${{ steps.push.outputs.sha }}
+
+    steps:
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          # Fall back to the built-in token when GH_TOKEN is not configured.
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream & detect new commits
+        id: sync
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${TARGET_BRANCH}" --tags --force --prune
+
+          # Upstream version = whichever is higher: master package.json or newest semver tag.
+          PKG_VERSION=$(git show "upstream/${TARGET_BRANCH}:package.json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version","0.0.0"))')
+          LATEST_TAG=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          LATEST_TAG=${LATEST_TAG:-v${PKG_VERSION}}
+
+          NEW_VERSION=$(python3 - "${PKG_VERSION}" "${LATEST_TAG}" <<'PY'
+          import re, sys
+
+          def key(value):
+              m = re.match(r'^v?(\d+)\.(\d+)\.(\d+)', value.strip())
+              return tuple(int(p) for p in m.groups()) if m else (0, 0, 0)
+
+          versions = [v.strip() for v in sys.argv[1:] if v and v.strip()]
+          best = max(versions, key=key)
+          print(best if best.startswith('v') else 'v' + best)
+          PY
+          )
+
+          # The real signal: commits upstream has that we do not.
+          BEHIND=$(git rev-list --count "HEAD..upstream/${TARGET_BRANCH}")
+          AHEAD=$(git rev-list --count "upstream/${TARGET_BRANCH}..HEAD")
+          LOCAL_VERSION=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
+
+          echo "Upstream version : ${NEW_VERSION} (package.json ${PKG_VERSION}, tag ${LATEST_TAG})"
+          echo "Local version    : ${LOCAL_VERSION}"
+          echo "Commits behind   : ${BEHIND}"
+          echo "Local patch cmts : ${AHEAD}"
+
+          if [ "${BEHIND}" -eq 0 ] && [ "${FORCE}" != "true" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Already up to date with ${UPSTREAM_REPO}@${NEW_VERSION} — nothing to sync"
+          else
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Upstream has ${BEHIND} new commit(s) (${NEW_VERSION}) — syncing"
+          fi
+
+          {
+            echo "version=${NEW_VERSION}"
+            echo "local_version=${LOCAL_VERSION}"
+            echo "behind=${BEHIND}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Rebase local patches onto upstream
+        if: steps.sync.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+
+          if ! git rebase "upstream/${TARGET_BRANCH}"; then
+            echo "::warning::Clean rebase hit conflicts; retrying with local patches winning conflicting hunks."
+            git rebase --abort || true
+            # During a rebase "-X theirs" means our own commits win over upstream.
+            git rebase -X theirs "upstream/${TARGET_BRANCH}"
+          fi
+
+          # Safety net: our patch commits must still sit on top of upstream.
+          PATCH_COMMITS=$(git rev-list --count "upstream/${TARGET_BRANCH}..HEAD")
+          if [ "${PATCH_COMMITS}" -eq 0 ]; then
+            echo "::error::Rebase left no local commits on top of upstream — aborting so the patch is not lost."
+            exit 1
+          fi
+          echo "Patch commits preserved on top of upstream: ${PATCH_COMMITS}"
+          git log --oneline -5
+
+      - name: Force-push rebased branch
+        id: push
+        if: steps.sync.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          git fetch origin "${TARGET_BRANCH}"
+          git push origin "HEAD:${TARGET_BRANCH}" --force-with-lease
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "::notice::Pushed rebased ${TARGET_BRANCH} (${{ steps.sync.outputs.version }})"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners: no QEMU emulation. ubuntu-24.04-arm is free for public repos.
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout synced revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build (${{ matrix.arch }}) and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=9router
+            org.opencontainers.image.version=${{ needs.sync.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.sync.outputs.sha }}
+          outputs: >-
+            type=image,name=docker.io/${{ secrets.DOCKERHUB_USERNAME }}/9router,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=9router-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=9router-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          if [ -z "${digest}" ]; then
+            echo "::error::Build produced no digest — refusing to publish a partial image."
+            exit 1
+          fi
+          touch "/tmp/digests/${digest#sha256:}"
+          echo "Pushed ${digest} for ${{ matrix.platform }}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [sync, build]
+    if: needs.sync.outputs.updated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/9router
+          VERSION: ${{ needs.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          SOURCES=""
+          for f in /tmp/digests/*; do
+            SOURCES="${SOURCES} ${IMAGE}@sha256:$(basename "$f")"
+          done
+          echo "Merging:${SOURCES}"
+          docker buildx imagetools create \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:latest" \
+            ${SOURCES}
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
